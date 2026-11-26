@@ -1,14 +1,17 @@
-"""Turnstile token solver for restockd's external-solver contract.
+"""Captcha token solver for restockd's external-solver contract (Turnstile, reCAPTCHA v2).
 
 POST /solve   Authorization: Bearer <SOLVER_TOKEN>
-  request  {"kind":"turnstile","site_key":"0x4AAA...","page_url":"https://shop.example/cart","action":"","cdata":""}
+  request  {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://shop.example/cart","action":"","cdata":""}
   response {"token":"...","user_agent":"..."} | {"error":"..."}
 GET  /healthz -> ok
 
 How: a headful Chromium (patchright, under Xvfb) opens page_url, but that one request is
-fulfilled locally with a minimal page that only renders the Turnstile widget. The widget
-therefore runs on the right hostname (tokens are bound to it) without touching the shop's
-real page. The browser starts on demand and closes after IDLE_SEC without requests.
+fulfilled locally with a minimal page that only renders the widget. The widget therefore runs
+on the right hostname (tokens are bound to it) without touching the shop's real page. The
+browser starts on demand and closes after IDLE_SEC without requests.
+
+reCAPTCHA v2 is rendered invisible and executed (WHMCS uses invisible keys); a checkbox key
+falls back to the checkbox. An image challenge is not solved: the request fails instead.
 """
 
 import json
@@ -50,6 +53,36 @@ window.__tsReady = function () {
 </body></html>"""
 
 
+RC_STUB = """<!doctype html><html><head><meta charset="utf-8"><title>verify</title></head>
+<body style="margin:40px">
+<div id="rc"></div>
+<script>
+// Same contract as STUB: results in the DOM. Invisible first; a key of the checkbox type
+// rejects invisible rendering, then the checkbox is rendered and clicked by the solver.
+window.__rcReady = function () {
+  var base = {sitekey: %(site_key)s,
+    callback: function (t) { document.body.dataset.tsToken = t; },
+    'error-callback': function () { document.body.dataset.tsError = 'widget error'; },
+    'expired-callback': function () { delete document.body.dataset.tsToken; }};
+  try {
+    var id = grecaptcha.render('rc', Object.assign({size: 'invisible'}, base));
+    grecaptcha.execute(id);
+    document.body.dataset.rcMode = 'invisible';
+  } catch (e) {
+    try {
+      document.getElementById('rc').innerHTML = '';
+      grecaptcha.render('rc', base);
+      document.body.dataset.rcMode = 'checkbox';
+    } catch (e2) { document.body.dataset.tsError = 'render: ' + String(e2); }
+  }
+};
+</script>
+<script src="https://www.google.com/recaptcha/api.js?onload=__rcReady&render=explicit"></script>
+</body></html>"""
+
+KINDS = ("turnstile", "recaptcha_v2")
+
+
 class Browser:
     """One Chromium, started lazily and owned by a single worker thread.
 
@@ -64,9 +97,9 @@ class Browser:
         self.last_used = 0.0
         threading.Thread(target=self._worker, daemon=True).start()
 
-    def solve(self, site_key, page_url, action="", cdata=""):
+    def solve(self, kind, site_key, page_url, action="", cdata=""):
         done = Future()
-        self.jobs.put((done, (site_key, page_url, action, cdata)))
+        self.jobs.put((done, (kind, site_key, page_url, action, cdata)))
         return done.result(timeout=SOLVE_TIMEOUT + 60)
 
     def _worker(self):
@@ -116,16 +149,19 @@ class Browser:
                 pass
             self.browser, self.pw = None, None
 
-    def _solve(self, site_key, page_url, action, cdata):
+    def _solve(self, kind, site_key, page_url, action, cdata):
         target = urlsplit(page_url)
         stub_url = f"{target.scheme}://{target.netloc}{target.path or '/'}"
-        # Only pass action / cData when given: turnstile.render throws on null values.
-        options = {"sitekey": site_key}
-        if action:
-            options["action"] = action
-        if cdata:
-            options["cData"] = cdata
-        html = STUB % {"options": json.dumps(options)}
+        if kind == "recaptcha_v2":
+            html = RC_STUB % {"site_key": json.dumps(site_key)}
+        else:
+            # Only pass action / cData when given: turnstile.render throws on null values.
+            options = {"sitekey": site_key}
+            if action:
+                options["action"] = action
+            if cdata:
+                options["cData"] = cdata
+            html = STUB % {"options": json.dumps(options)}
         context = self.browser.new_context(viewport={"width": 800, "height": 600})
         try:
             page = context.new_page()
@@ -139,9 +175,15 @@ class Browser:
                     return {"token": token, "user_agent": page.evaluate("navigator.userAgent")}
                 error = page.evaluate("document.body.dataset.tsError || ''")
                 if error:
-                    raise RuntimeError(f"turnstile error {error}")
-                # Managed / interactive widgets show a checkbox; click it a few times at most.
-                if clicked < 4 and time.time() >= next_click and self._click_checkbox(page):
+                    raise RuntimeError(f"{kind} error {error}")
+                if kind == "recaptcha_v2":
+                    if self._recaptcha_image_challenge(page):
+                        raise RuntimeError("recaptcha_v2: image challenge shown (not solved automatically)")
+                    if clicked < 2 and time.time() >= next_click and self._click_recaptcha_checkbox(page):
+                        clicked += 1
+                        next_click = time.time() + 6
+                # Managed / interactive Turnstile widgets show a checkbox; click it a few times at most.
+                elif clicked < 4 and time.time() >= next_click and self._click_checkbox(page):
                     clicked += 1
                     next_click = time.time() + 6
                 page.wait_for_timeout(1000)
@@ -152,6 +194,27 @@ class Browser:
             raise TimeoutError(f"no token within {SOLVE_TIMEOUT}s")
         finally:
             context.close()
+
+    @staticmethod
+    def _recaptcha_image_challenge(page):
+        """The image challenge lives in the bframe iframe, which becomes visible (tall) when shown."""
+        for frame in page.locator('iframe[src*="recaptcha"][src*="bframe"]').all():
+            box = frame.bounding_box()
+            if box and box["height"] > 100:
+                return True
+        return False
+
+    @staticmethod
+    def _click_recaptcha_checkbox(page):
+        """Checkbox mode only: the anchor iframe is in the normal DOM."""
+        if page.evaluate("document.body.dataset.rcMode || ''") != "checkbox":
+            return False
+        anchor = page.frame_locator('iframe[src*="recaptcha"][src*="anchor"]').locator("#recaptcha-anchor")
+        try:
+            anchor.click(timeout=3000, delay=80)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _click_checkbox(page):
@@ -199,17 +262,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._reply(400, {"error": "bad json"})
         kind, site_key, page_url = req.get("kind", "turnstile"), req.get("site_key", ""), req.get("page_url", "")
-        if kind != "turnstile":
+        if kind not in KINDS:
             return self._reply(400, {"error": f"unsupported kind {kind}"})
         if not site_key or not page_url.startswith(("https://", "http://")):
             return self._reply(400, {"error": "site_key and page_url are required"})
         started = time.time()
         try:
-            result = BROWSER.solve(site_key, page_url, req.get("action", ""), req.get("cdata", ""))
+            result = BROWSER.solve(kind, site_key, page_url, req.get("action", ""), req.get("cdata", ""))
         except Exception as exc:  # noqa: BLE001 - report every failure to the caller
             log.warning("solve %s failed after %.1fs: %s", urlsplit(page_url).netloc, time.time() - started, exc)
             return self._reply(200, {"error": str(exc)})
-        log.info("solved %s in %.1fs", urlsplit(page_url).netloc, time.time() - started)
+        log.info("solved %s %s in %.1fs", kind, urlsplit(page_url).netloc, time.time() - started)
         self._reply(200, result)
 
 
