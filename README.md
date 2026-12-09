@@ -12,19 +12,22 @@
 
 ## 快速开始
 
-需要 Docker（含 compose 插件）。镜像基于 [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr)
-（已带 Chromium + Xvfb + Python），只多装 patchright 和 ddddocr。
+和 restockd 一起用：直接用 [restockd 的 Docker Compose 部署](https://github.com/genguzzz/restockd#部署docker-compose推荐)，
+已包含本服务和 FlareSolverr，地址和 token 自动配好，下面的步骤可以跳过。
+
+单独部署需要 Docker（含 compose 插件）。镜像 `ghcr.io/genguzzz/turnstile-solver`（amd64 / arm64）基于
+[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr)（已带 Chromium + Xvfb + Python），只多装 patchright 和 ddddocr。
 
 ```bash
 git clone https://github.com/genguzzz/turnstile-solver && cd turnstile-solver
 cp solver.env.example solver.env
 sed -i "s/^SOLVER_TOKEN=.*/SOLVER_TOKEN=$(openssl rand -hex 24)/" solver.env && chmod 600 solver.env
-docker compose up -d --build
-curl -s http://127.0.0.1:8192/healthz      # {"ok": true, "browser": false, "queued": 0}
+docker compose pull && docker compose up -d     # 改了代码就 docker compose up -d --build
+curl -s http://127.0.0.1:8192/healthz           # {"ok": true, "browser": false, "queued": 0}
 ```
 
-默认只监听 `127.0.0.1:8192`（compose 用 host 网络），调用方要在同一台机器上。要跨机器访问，改
-`SOLVER_LISTEN` 并自己加防火墙 / 反向代理，务必保留 token。
+这份 compose 用 host 网络、只监听 `127.0.0.1:8192`，调用方要在同一台机器上（代理出口写 `127.0.0.1` 也能直接用）。
+要跨机器访问，改 `SOLVER_LISTEN` 并自己加防火墙 / 反向代理，务必保留 token。
 
 ### 接入 restockd
 
@@ -32,7 +35,7 @@ restockd 界面 → 设置 → 验证码求解：
 
 | 字段 | 值 |
 | --- | --- |
-| 外部求解服务 URL | `http://127.0.0.1:8192/solve` |
+| 外部求解服务 URL | `http://127.0.0.1:8192/solve`（同一 compose 网络里为 `http://turnstile-solver:8192/solve`） |
 | Token | `solver.env` 里的 `SOLVER_TOKEN` |
 
 保存后，自动登录、锁单遇到的 Turnstile / reCAPTCHA / 图片验证码都会先交给本服务，失败才进人工收件箱。

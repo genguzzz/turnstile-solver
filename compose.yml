@@ -1,7 +1,7 @@
 services:
   turnstile-solver:
+    image: ghcr.io/genguzzz/turnstile-solver:latest   # or build locally: docker compose up -d --build
     build: .
-    image: turnstile-solver:local
     container_name: turnstile-solver
     network_mode: host          # listens on 127.0.0.1:8192 only (SOLVER_LISTEN)
     init: true                  # xvfb-run hangs waiting for Xvfb's ready signal when it is PID 1
