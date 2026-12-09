@@ -2,7 +2,7 @@
 
 POST /solve   Authorization: Bearer <SOLVER_TOKEN>
   request  {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://shop.example/cart","action":"","cdata":"",
-            "proxy":"socks5://127.0.0.1:10808"}   (proxy optional: the site's egress; the token is made from that IP)
+            "proxy":"socks5://127.0.0.1:1080"}   (proxy optional: the site's egress; the token is made from that IP)
            add "click":"#login" to use the real page instead (see below)
            {"kind":"image","image":"<base64 png/jpg>","page_url":"..."}   (classic text captcha, OCR by ddddocr)
   response {"token":"...","user_agent":"..."} | {"error":"..."}   (image: token = recognised text)
@@ -14,10 +14,10 @@ on the right hostname (tokens are bound to it) without touching the shop's real 
 browser starts on demand and closes after IDLE_SEC without requests.
 
 Click mode ("click": CSS selector of the page's own submit button): some sites only accept a token
-from their own widget fired by a real click and posted within about a second (sixtynet's WHMCS login
-checks this). The solver then loads the real page, fills empty required fields of that form with
-throw-away values, clicks the button and holds the form post the page makes (it never reaches the
-site): the response is the token from that post, for the caller to submit at once.
+from their own widget fired by a real click and posted within about a second (seen on a WHMCS
+login). The solver then loads the real page, points that form's action at javascript:void(0) so
+nothing is sent, fills empty required fields with throw-away values, clicks the button and reads the
+token the widget writes to its response field: the caller must submit it at once.
 
 reCAPTCHA v2 is rendered invisible and executed (WHMCS uses invisible keys); a checkbox key
 falls back to the checkbox. An image challenge is not solved: the request fails instead.
