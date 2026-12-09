@@ -28,15 +28,17 @@ wrong answer can be checked later against what the site rejected.
 """
 
 import base64
+import faulthandler
 import json
 import logging
 import os
 import queue
+import signal
 import threading
 import time
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from patchright.sync_api import sync_playwright
 
@@ -101,16 +103,29 @@ KINDS = ("turnstile", "recaptcha_v2", "image")
 # Form fields a widget writes its token to, in the order they are looked for.
 RESPONSE_FIELDS = ("g-recaptcha-response", "h-captcha-response", "cf-turnstile-response")
 
-# Runs on the submit button: fill the empty required / credential inputs of its form with throw-away
-# values so the browser's own validation lets the click through (the post is held, never sent).
-FILL_FORM = """(button) => {
+# Runs on the submit button before the click: point its form at javascript:void(0) so submitting it sends
+# nothing, and fill the empty required / credential inputs with throw-away values so the browser's own
+# validation lets the click through. The token is then read from the widget's response field.
+PREPARE_FORM = """(button) => {
   const form = button.form || button.closest('form');
-  if (!form) return;
+  if (!form) return false;
+  form.setAttribute('action', 'javascript:void(0)');
   for (const input of form.querySelectorAll('input')) {
     if (input.value || input.type === 'hidden' || input.type === 'checkbox' || input.type === 'radio') continue;
     if (!input.required && input.type !== 'email' && input.type !== 'password') continue;
     input.value = input.type === 'email' ? 'solver@example.com' : 'solver-placeholder-1';
   }
+  return true;
+}"""
+
+# Reads the first non-empty widget response field (the widget fills it before the form is submitted).
+READ_RESPONSE = """(names) => {
+  for (const name of names) {
+    for (const field of document.getElementsByName(name)) {
+      if (field.value) return field.value;
+    }
+  }
+  return '';
 }"""
 
 
@@ -280,9 +295,7 @@ class Browser:
                 elif clicked < 4 and time.time() >= next_click and self._click_checkbox(page):
                     clicked += 1
                     next_click = time.time() + 6
-                # Poll fast: some sites only accept a token posted within ~1 s of its creation
-                # (sixtynet's WHMCS checks challenge_ts), so every 100 ms of delay here counts.
-                page.wait_for_timeout(100)
+                page.wait_for_timeout(1000)
             try:
                 page.screenshot(path="/tmp/last-fail.png")  # docker cp turnstile-solver:/tmp/last-fail.png .
             except Exception:  # noqa: BLE001
@@ -293,16 +306,6 @@ class Browser:
 
     def _solve_click(self, page_url, selector, proxy=""):
         context = self.browser.new_context(viewport={"width": 1200, "height": 900}, proxy=proxy_option(proxy))
-        held = {}
-
-        def hold(route):
-            request = route.request
-            if request.method == "POST" and request.is_navigation_request():
-                held["form"] = parse_qs(request.post_data or "")
-                route.fulfill(status=200, content_type="text/html", body="<html><body>held</body></html>")
-            else:
-                route.continue_()
-
         # Closed by the worker after the reply: the token must reach the caller without that delay.
         self.closing.append(context)
         deadline = time.time() + SOLVE_TIMEOUT  # one budget for every step: slow sites must not stack timeouts
@@ -310,40 +313,29 @@ class Browser:
         def left_ms():
             return max(int((deadline - time.time()) * 1000), 1)
 
+        # No request interception here: a route handler firing while the context closes deadlocks the
+        # sync API (seen as the worker hanging on context.close()). The form is disarmed in the page instead.
         page = context.new_page()
-        log.debug("click: goto %s", page_url)
         page.goto(page_url, wait_until="domcontentloaded", timeout=left_ms())
-        log.debug("click: loaded")
-        user_agent = page.evaluate("navigator.userAgent")  # the click navigates; read it first
         button = page.locator(selector).first
         button.wait_for(state="visible", timeout=left_ms())
         # The site's widget must be rendered before the click, or the form goes out without a token.
         page.locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare"]').first.wait_for(state="attached", timeout=left_ms())
-        log.debug("click: widget ready")
-        button.evaluate(FILL_FORM)
-        page.route("**/*", hold)
-        log.debug("click: clicking")
+        if not button.evaluate(PREPARE_FORM):
+            raise RuntimeError(f"click: {selector} is not inside a form")
+        user_agent = page.evaluate("navigator.userAgent")
         button.click(timeout=left_ms())
-        log.debug("click: clicked")
         next_check = time.time() + 1
         while time.time() < deadline:
-            if "form" in held:
-                for field in RESPONSE_FIELDS:
-                    token = (held["form"].get(field) or [""])[0]
-                    if token:
-                        return {"token": token, "user_agent": user_agent}
-                raise RuntimeError("click: form posted without a captcha token")
-            image_challenge = False
+            token = page.evaluate(READ_RESPONSE, list(RESPONSE_FIELDS))
+            if token:
+                return {"token": token, "user_agent": user_agent}
             if time.time() >= next_check:  # slow check: keep it off the token's path
                 next_check = time.time() + 1
-                try:
-                    image_challenge = self._recaptcha_image_challenge(page)
-                except Exception:  # noqa: BLE001 - the held post navigates the page
-                    pass
-            if image_challenge:
-                raise RuntimeError("recaptcha_v2: image challenge shown (not solved automatically)")
+                if self._recaptcha_image_challenge(page):
+                    raise RuntimeError("recaptcha_v2: image challenge shown (not solved automatically)")
             page.wait_for_timeout(50)
-        raise TimeoutError(f"click: no form post within {SOLVE_TIMEOUT}s")
+        raise TimeoutError(f"click: no token within {SOLVE_TIMEOUT}s")
 
     @staticmethod
     def _recaptcha_image_challenge(page):
@@ -452,6 +444,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    faulthandler.register(signal.SIGUSR1)  # docker exec turnstile-solver kill -USR1 <pid>: dump thread stacks
     if not TOKEN:
         log.warning("SOLVER_TOKEN is empty: /solve is unauthenticated")
     host, port = LISTEN.rsplit(":", 1)

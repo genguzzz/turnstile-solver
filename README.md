@@ -23,9 +23,12 @@ reCAPTCHA v2 先按隐形组件渲染并 `execute`（WHMCS 自带验证码用隐
 点击模式（请求带 `click` = 页面自己提交按钮的选择器）：有的站点只认自家控件经**真实点击**生成、并在约 1 秒内
 送达的 token。SixtyNet 的 WHMCS 登录实测（2026-12-09）：拦截页、注入控件、脚本 `execute` 页面控件拿到的 token
 全被拒（Captcha verification failed）；真实点击 `#login` 后立刻提交能过，同样的 token 晚 1 秒提交就被拒。
-此模式打开真实页面，用占位值填表单必填项，点击按钮，把页面发出的表单 POST 就地拦下（不会到站点），
-返回其中的 token；浏览器上下文在回包之后才关，调用方拿到后必须立刻提交（用已建好的连接），单次约 75% 通过，
-restockd 登录会整体重试 3 次。所有步骤共用 `SOLVE_TIMEOUT` 一个总时限（站点慢时不叠加超时）。
+此模式打开真实页面，先把按钮所在表单的 action 改成 `javascript:void(0)`（提交时什么都不发，占位值不会到站点），
+用占位值填必填项，点击按钮，从控件写入的 `g-recaptcha-response` 字段读 token（它在表单提交前就填好）。
+浏览器上下文在回包之后才关，调用方拿到后必须立刻提交（用已建好的连接），单次约 75% 通过，restockd 登录会整体重试 3 次。
+所有步骤共用 `SOLVE_TIMEOUT` 一个总时限（站点慢时不叠加超时）。
+不要改回网络拦截（`page.route` 拦表单 POST）：拦截回调在关闭上下文时触发会让同步 API 死锁，工作线程卡死、后续请求全部 120 s 超时。
+卡住时 `docker exec turnstile-solver kill -USR1 <python 的 pid>` 把线程栈打到日志里（发给容器本身会被 init 接走）。
 
 ## 部署（bero，`/opt/turnstile-solver`）
 
