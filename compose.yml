@@ -5,7 +5,7 @@ services:
     container_name: turnstile-solver
     network_mode: host          # listens on 127.0.0.1:8192 only (SOLVER_LISTEN)
     init: true                  # xvfb-run hangs waiting for Xvfb's ready signal when it is PID 1
-    env_file: solver.env        # SOLVER_TOKEN=<random>; not committed
+    env_file: solver.env        # from solver.env.example; not committed
     environment:
       - SOLVER_LISTEN=127.0.0.1:8192
       - IDLE_SEC=300
