@@ -1,11 +1,13 @@
 # turnstile-solver
 
-验证码 token 求解服务（Cloudflare Turnstile、reCAPTCHA v2），实现 restockd 的外部求解协议（设置页「外部求解服务」）：
+验证码求解服务（Cloudflare Turnstile、reCAPTCHA v2、传统图片验证码），实现 restockd 的外部求解协议（设置页「外部求解服务」）：
 
 ```
 POST http://127.0.0.1:8192/solve   Authorization: Bearer <SOLVER_TOKEN>
 {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://usvps24.com/cart","action":""}
 → {"token":"...","user_agent":"..."}   失败 → {"error":"..."}
+{"kind":"image","image":"<base64>","page_url":"..."} → {"token":"CR4KQ"}   （ddddocr，不开浏览器）
+加 "click":"#login" → 真实页面点击模式（见下）
 GET /healthz → {"ok":true,"browser":false}
 ```
 
@@ -13,17 +15,25 @@ GET /healthz → {"ok":true,"browser":false}
 组件的最小页面——token 绑定的 hostname 正确，且不会访问商家真实页面（不触发它们的频率限制）。
 浏览器按需启动，空闲 `IDLE_SEC`（默认 300 秒）后关闭；求解串行。
 
-reCAPTCHA v2 先按隐形组件渲染并 `execute`（WHMCS 自带验证码用隐形 key），复选框 key 退回点复选框；
-出现图片挑战直接报错，不做破解。注意：这样拿到的 token 有的站点后端不认（SixtyNet 的 WHMCS 登录实测
-「Captcha verification failed」，同一账号真实浏览器点按钮能登录），只适合校验宽松的站点。
+图片验证码用 ddddocr 默认模型（usvps24 结算码实测 8/8，约 8 ms）；每张图存到 `./samples/<时间>-<host>-<答案>.png`（最新 300 张），站点报码错时拿来对照。
 
-## 部署（greencloud）
+reCAPTCHA v2 先按隐形组件渲染并 `execute`（WHMCS 自带验证码用隐形 key），复选框 key 退回点复选框；
+出现图片挑战直接报错，不做破解。
+
+点击模式（请求带 `click` = 页面自己提交按钮的选择器）：有的站点只认自家控件经**真实点击**生成、并在约 1 秒内
+送达的 token。SixtyNet 的 WHMCS 登录实测（2026-12-09）：拦截页、注入控件、脚本 `execute` 页面控件拿到的 token
+全被拒（Captcha verification failed）；真实点击 `#login` 后立刻提交能过，同样的 token 晚 1 秒提交就被拒。
+此模式打开真实页面，用占位值填表单必填项，点击按钮，把页面发出的表单 POST 就地拦下（不会到站点），
+返回其中的 token；浏览器上下文在回包之后才关，调用方拿到后必须立刻提交（用已建好的连接），单次约 75% 通过，
+restockd 登录会整体重试 3 次。所有步骤共用 `SOLVE_TIMEOUT` 一个总时限（站点慢时不叠加超时）。
+
+## 部署（bero，`/opt/turnstile-solver`）
 
 镜像基于 FlareSolverr 镜像，只多一层 patchright。
 
 ```bash
-rsync -a --exclude .git ./ greencloud:/opt/turnstile-solver/
-ssh greencloud
+rsync -a --exclude .git ./ bero:/opt/turnstile-solver/
+ssh bero
 cd /opt/turnstile-solver
 [ -f solver.env ] || echo "SOLVER_TOKEN=$(openssl rand -hex 24)" > solver.env && chmod 600 solver.env
 docker compose up -d --build

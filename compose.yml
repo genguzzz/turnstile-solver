@@ -10,6 +10,9 @@ services:
       - SOLVER_LISTEN=127.0.0.1:8192
       - IDLE_SEC=300
       - TZ=Asia/Shanghai
+      - SAMPLES_DIR=/samples      # image-code samples named <time>-<host>-<answer>, newest 300 kept
+    volumes:
+      - ./samples:/samples
     shm_size: 256m
     mem_limit: 900m
     restart: unless-stopped

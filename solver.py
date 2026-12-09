@@ -1,8 +1,11 @@
-"""Captcha token solver for restockd's external-solver contract (Turnstile, reCAPTCHA v2).
+"""Captcha solver for restockd's external-solver contract (Turnstile, reCAPTCHA v2, image codes).
 
 POST /solve   Authorization: Bearer <SOLVER_TOKEN>
-  request  {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://shop.example/cart","action":"","cdata":""}
-  response {"token":"...","user_agent":"..."} | {"error":"..."}
+  request  {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://shop.example/cart","action":"","cdata":"",
+            "proxy":"socks5://127.0.0.1:10808"}   (proxy optional: the site's egress; the token is made from that IP)
+           add "click":"#login" to use the real page instead (see below)
+           {"kind":"image","image":"<base64 png/jpg>","page_url":"..."}   (classic text captcha, OCR by ddddocr)
+  response {"token":"...","user_agent":"..."} | {"error":"..."}   (image: token = recognised text)
 GET  /healthz -> ok
 
 How: a headful Chromium (patchright, under Xvfb) opens page_url, but that one request is
@@ -10,10 +13,21 @@ fulfilled locally with a minimal page that only renders the widget. The widget t
 on the right hostname (tokens are bound to it) without touching the shop's real page. The
 browser starts on demand and closes after IDLE_SEC without requests.
 
+Click mode ("click": CSS selector of the page's own submit button): some sites only accept a token
+from their own widget fired by a real click and posted within about a second (sixtynet's WHMCS login
+checks this). The solver then loads the real page, fills empty required fields of that form with
+throw-away values, clicks the button and holds the form post the page makes (it never reaches the
+site): the response is the token from that post, for the caller to submit at once.
+
 reCAPTCHA v2 is rendered invisible and executed (WHMCS uses invisible keys); a checkbox key
 falls back to the checkbox. An image challenge is not solved: the request fails instead.
+
+Image codes skip the browser: ddddocr's default model (loaded on first use) reads them in ~50 ms.
+Every image is kept in SAMPLES_DIR as <time>-<host>-<answer>.<ext> (newest SAMPLES_KEEP) so a
+wrong answer can be checked later against what the site rejected.
 """
 
+import base64
 import json
 import logging
 import os
@@ -22,7 +36,7 @@ import threading
 import time
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from patchright.sync_api import sync_playwright
 
@@ -31,9 +45,11 @@ TOKEN = os.environ.get("SOLVER_TOKEN", "")
 CHROMIUM = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium")
 IDLE_SEC = int(os.environ.get("IDLE_SEC", "300"))
 SOLVE_TIMEOUT = int(os.environ.get("SOLVE_TIMEOUT_SEC", "60"))
+SAMPLES_DIR = os.environ.get("SAMPLES_DIR", "/samples")
+SAMPLES_KEEP = int(os.environ.get("SAMPLES_KEEP", "300"))
 
 log = logging.getLogger("turnstile-solver")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
 STUB = """<!doctype html><html><head><meta charset="utf-8"><title>verify</title></head>
 <body style="margin:40px">
@@ -80,7 +96,74 @@ window.__rcReady = function () {
 <script src="https://www.google.com/recaptcha/api.js?onload=__rcReady&render=explicit"></script>
 </body></html>"""
 
-KINDS = ("turnstile", "recaptcha_v2")
+KINDS = ("turnstile", "recaptcha_v2", "image")
+
+# Form fields a widget writes its token to, in the order they are looked for.
+RESPONSE_FIELDS = ("g-recaptcha-response", "h-captcha-response", "cf-turnstile-response")
+
+# Runs on the submit button: fill the empty required / credential inputs of its form with throw-away
+# values so the browser's own validation lets the click through (the post is held, never sent).
+FILL_FORM = """(button) => {
+  const form = button.form || button.closest('form');
+  if (!form) return;
+  for (const input of form.querySelectorAll('input')) {
+    if (input.value || input.type === 'hidden' || input.type === 'checkbox' || input.type === 'radio') continue;
+    if (!input.required && input.type !== 'email' && input.type !== 'password') continue;
+    input.value = input.type === 'email' ? 'solver@example.com' : 'solver-placeholder-1';
+  }
+}"""
+
+
+class ImageReader:
+    """ddddocr wrapper: one model, loaded lazily, used under a lock (onnx session is not shared-safe)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ocr = None
+
+    def read(self, data):
+        with self.lock:
+            if self.ocr is None:
+                import ddddocr  # heavy import: only when the first image arrives
+
+                self.ocr = ddddocr.DdddOcr(show_ad=False)
+            raw = self.ocr.classification(data)
+        return "".join(ch for ch in raw if ch.isalnum()).upper()
+
+
+def save_sample(data, host, answer):
+    """Keep the image for later diagnosis; never fail the request because of it."""
+    try:
+        os.makedirs(SAMPLES_DIR, exist_ok=True)
+        ext = "jpg" if data[:3] == b"\xff\xd8\xff" else "png"
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}-{host or 'unknown'}-{answer or 'EMPTY'}.{ext}"
+        with open(os.path.join(SAMPLES_DIR, name), "wb") as f:
+            f.write(data)
+        for old in sorted(os.listdir(SAMPLES_DIR))[:-SAMPLES_KEEP]:
+            os.remove(os.path.join(SAMPLES_DIR, old))
+        return name
+    except OSError as exc:
+        log.warning("save sample: %s", exc)
+        return ""
+
+
+READER = ImageReader()
+
+
+def proxy_option(raw):
+    """restockd's egress URL (http://user:pass@host:port, socks5://host:port) -> Playwright proxy dict."""
+    if not raw:
+        return None
+    parts = urlsplit(raw)
+    scheme = {"socks5h": "socks5"}.get(parts.scheme, parts.scheme)
+    if scheme not in ("http", "https", "socks5") or not parts.hostname or not parts.port:
+        raise ValueError(f"unsupported proxy scheme or address: {scheme}")
+    option = {"server": f"{scheme}://{parts.hostname}:{parts.port}"}
+    if parts.username:
+        if scheme == "socks5":
+            raise ValueError("Chromium does not support socks5 proxies with credentials")
+        option["username"], option["password"] = unquote(parts.username), unquote(parts.password or "")
+    return option
 
 
 class Browser:
@@ -95,11 +178,12 @@ class Browser:
         self.pw = None
         self.browser = None
         self.last_used = 0.0
+        self.closing = []  # contexts to close after the reply went out (click-mode tokens age fast)
         threading.Thread(target=self._worker, daemon=True).start()
 
-    def solve(self, kind, site_key, page_url, action="", cdata=""):
+    def solve(self, kind, site_key, page_url, action="", cdata="", proxy="", click=""):
         done = Future()
-        self.jobs.put((done, (kind, site_key, page_url, action, cdata)))
+        self.jobs.put((done, (kind, site_key, page_url, action, cdata, proxy, click)))
         return done.result(timeout=SOLVE_TIMEOUT + 60)
 
     def _worker(self):
@@ -120,6 +204,12 @@ class Browser:
                 self._stop()  # a broken browser must not poison the next request
                 done.set_exception(exc)
             finally:
+                for context in self.closing:
+                    try:
+                        context.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.closing.clear()
                 self.last_used = time.time()
 
     def _start(self):
@@ -149,7 +239,9 @@ class Browser:
                 pass
             self.browser, self.pw = None, None
 
-    def _solve(self, kind, site_key, page_url, action, cdata):
+    def _solve(self, kind, site_key, page_url, action, cdata, proxy="", click=""):
+        if click:
+            return self._solve_click(page_url, click, proxy)
         target = urlsplit(page_url)
         stub_url = f"{target.scheme}://{target.netloc}{target.path or '/'}"
         if kind == "recaptcha_v2":
@@ -162,7 +254,9 @@ class Browser:
             if cdata:
                 options["cData"] = cdata
             html = STUB % {"options": json.dumps(options)}
-        context = self.browser.new_context(viewport={"width": 800, "height": 600})
+        # Some sites only accept a token made from the IP that posts the form (or refuse this host's IP):
+        # restockd passes the site's egress proxy, and the widget runs through it.
+        context = self.browser.new_context(viewport={"width": 800, "height": 600}, proxy=proxy_option(proxy))
         try:
             page = context.new_page()
             page.route(stub_url + "*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html))
@@ -186,7 +280,9 @@ class Browser:
                 elif clicked < 4 and time.time() >= next_click and self._click_checkbox(page):
                     clicked += 1
                     next_click = time.time() + 6
-                page.wait_for_timeout(1000)
+                # Poll fast: some sites only accept a token posted within ~1 s of its creation
+                # (sixtynet's WHMCS checks challenge_ts), so every 100 ms of delay here counts.
+                page.wait_for_timeout(100)
             try:
                 page.screenshot(path="/tmp/last-fail.png")  # docker cp turnstile-solver:/tmp/last-fail.png .
             except Exception:  # noqa: BLE001
@@ -194,6 +290,60 @@ class Browser:
             raise TimeoutError(f"no token within {SOLVE_TIMEOUT}s")
         finally:
             context.close()
+
+    def _solve_click(self, page_url, selector, proxy=""):
+        context = self.browser.new_context(viewport={"width": 1200, "height": 900}, proxy=proxy_option(proxy))
+        held = {}
+
+        def hold(route):
+            request = route.request
+            if request.method == "POST" and request.is_navigation_request():
+                held["form"] = parse_qs(request.post_data or "")
+                route.fulfill(status=200, content_type="text/html", body="<html><body>held</body></html>")
+            else:
+                route.continue_()
+
+        # Closed by the worker after the reply: the token must reach the caller without that delay.
+        self.closing.append(context)
+        deadline = time.time() + SOLVE_TIMEOUT  # one budget for every step: slow sites must not stack timeouts
+
+        def left_ms():
+            return max(int((deadline - time.time()) * 1000), 1)
+
+        page = context.new_page()
+        log.debug("click: goto %s", page_url)
+        page.goto(page_url, wait_until="domcontentloaded", timeout=left_ms())
+        log.debug("click: loaded")
+        user_agent = page.evaluate("navigator.userAgent")  # the click navigates; read it first
+        button = page.locator(selector).first
+        button.wait_for(state="visible", timeout=left_ms())
+        # The site's widget must be rendered before the click, or the form goes out without a token.
+        page.locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare"]').first.wait_for(state="attached", timeout=left_ms())
+        log.debug("click: widget ready")
+        button.evaluate(FILL_FORM)
+        page.route("**/*", hold)
+        log.debug("click: clicking")
+        button.click(timeout=left_ms())
+        log.debug("click: clicked")
+        next_check = time.time() + 1
+        while time.time() < deadline:
+            if "form" in held:
+                for field in RESPONSE_FIELDS:
+                    token = (held["form"].get(field) or [""])[0]
+                    if token:
+                        return {"token": token, "user_agent": user_agent}
+                raise RuntimeError("click: form posted without a captcha token")
+            image_challenge = False
+            if time.time() >= next_check:  # slow check: keep it off the token's path
+                next_check = time.time() + 1
+                try:
+                    image_challenge = self._recaptcha_image_challenge(page)
+                except Exception:  # noqa: BLE001 - the held post navigates the page
+                    pass
+            if image_challenge:
+                raise RuntimeError("recaptcha_v2: image challenge shown (not solved automatically)")
+            page.wait_for_timeout(50)
+        raise TimeoutError(f"click: no form post within {SOLVE_TIMEOUT}s")
 
     @staticmethod
     def _recaptcha_image_challenge(page):
@@ -264,16 +414,41 @@ class Handler(BaseHTTPRequestHandler):
         kind, site_key, page_url = req.get("kind", "turnstile"), req.get("site_key", ""), req.get("page_url", "")
         if kind not in KINDS:
             return self._reply(400, {"error": f"unsupported kind {kind}"})
+        if kind == "image":
+            return self._solve_image(req, page_url)
         if not site_key or not page_url.startswith(("https://", "http://")):
             return self._reply(400, {"error": "site_key and page_url are required"})
         started = time.time()
         try:
-            result = BROWSER.solve(kind, site_key, page_url, req.get("action", ""), req.get("cdata", ""))
+            proxy_option(req.get("proxy", ""))  # reject a bad proxy before queueing
+            result = BROWSER.solve(kind, site_key, page_url, req.get("action", ""), req.get("cdata", ""), req.get("proxy", ""), req.get("click", ""))
         except Exception as exc:  # noqa: BLE001 - report every failure to the caller
             log.warning("solve %s failed after %.1fs: %s", urlsplit(page_url).netloc, time.time() - started, exc)
             return self._reply(200, {"error": str(exc)})
-        log.info("solved %s %s in %.1fs", kind, urlsplit(page_url).netloc, time.time() - started)
+        via = urlsplit(req.get("proxy", "")).port or "direct"
+        mode = " (click)" if req.get("click") else ""
+        log.info("solved %s%s %s via %s in %.1fs", kind, mode, urlsplit(page_url).netloc, via, time.time() - started)
         self._reply(200, result)
+
+    def _solve_image(self, req, page_url):
+        try:
+            data = base64.b64decode(req.get("image", ""), validate=True)
+        except ValueError:
+            return self._reply(400, {"error": "image must be base64"})
+        if not data:
+            return self._reply(400, {"error": "image is required"})
+        host = urlsplit(page_url).netloc
+        started = time.time()
+        try:
+            answer = READER.read(data)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("image %s ocr failed: %s", host, exc)
+            return self._reply(200, {"error": f"ocr: {exc}"})
+        sample = save_sample(data, host, answer)
+        log.info("solved image %s -> %r in %.0fms (%d bytes, sample %s)", host, answer, (time.time() - started) * 1000, len(data), sample)
+        if not answer:
+            return self._reply(200, {"error": "ocr: empty answer"})
+        self._reply(200, {"token": answer})
 
 
 def main():
