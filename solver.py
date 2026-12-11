@@ -114,6 +114,7 @@ PREPARE_FORM = """(button) => {
   if (!form) return false;
   form.setAttribute('action', 'javascript:void(0)');
   for (const input of form.querySelectorAll('input')) {
+    if (input.name === 'accepttos') input.checked = true;  // WHMCS terms box, often required by the page's own checks
     if (input.value || input.type === 'hidden' || input.type === 'checkbox' || input.type === 'radio') continue;
     if (!input.required && input.type !== 'email' && input.type !== 'password') continue;
     input.value = input.type === 'email' ? 'solver@example.com' : 'solver-placeholder-1';
@@ -338,13 +339,18 @@ class Browser:
         page = context.new_page()
         page.goto(page_url, wait_until="domcontentloaded", timeout=left_ms())
         button = page.locator(selector).first
-        button.wait_for(state="visible", timeout=left_ms())
+        # Themes may hide the form's real submit button behind a styled one that only forwards the click
+        # (WHMCS Lagom checkout: visible #checkout -> hidden #submit-checkout); attached is enough.
+        button.wait_for(state="attached", timeout=left_ms())
         # The site's widget must be rendered before the click, or the form goes out without a token.
         page.locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare"]').first.wait_for(state="attached", timeout=left_ms())
         if not button.evaluate(PREPARE_FORM):
             raise RuntimeError(f"click: {selector} is not inside a form")
         user_agent = page.evaluate("navigator.userAgent")
-        button.click(timeout=left_ms())
+        if button.is_visible():
+            button.click(timeout=left_ms())
+        else:
+            button.evaluate("b => b.click()")  # fires the same widget handler the forwarding button would
         next_check = time.time() + 1
         while time.time() < deadline:
             token = page.evaluate(READ_RESPONSE, list(RESPONSE_FIELDS))
