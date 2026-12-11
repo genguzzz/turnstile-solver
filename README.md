@@ -74,6 +74,7 @@ Content-Type: application/json
 | `action`、`cdata` | 否 | Turnstile 的 action / cData，页面有就照抄 |
 | `proxy` | 否 | `http://user:pass@host:port` 或 `socks5://host:port`；浏览器经它访问，适合校验 IP 的站点 |
 | `click` | 否 | 页面自己提交按钮的 CSS 选择器，启用点击模式（见下） |
+| `cookies`、`user_agent` | 否 | 仅点击模式：调用方会话的 Cookie（`a=1; b=2`）与 UA，打开要登录态的页面（如带购物车的结算页） |
 | `image` | image | 图片的 base64（png / jpg） |
 
 响应总是 JSON：成功 `{"token": "...", "user_agent": "..."}`（`image` 时 `token` 是识别出的字符），
@@ -102,7 +103,7 @@ curl -s http://127.0.0.1:8192/solve -H "Authorization: Bearer $TOKEN" \
 上面的方式拿到的 token 会被拒。此模式打开真实页面，把按钮所在表单的 action 改成 `javascript:void(0)`
 （提交时什么都不发出），用占位值填必填项，点击按钮，从控件写入的响应字段（`g-recaptcha-response` /
 `h-captcha-response` / `cf-turnstile-response`）读 token。浏览器上下文在回包之后才关；调用方拿到后要立刻
-提交，单次通过率约 70%，失败重试即可。
+提交，单次通过率约 70%，失败重试即可。需要登录态的页面（结算页）带上 `cookies` 与 `user_agent`，控件就在调用方同一会话、同一浏览器身份里运行。
 
 **图片验证码**：ddddocr 默认模型，首个请求时加载。每张图存为 `SAMPLES_DIR/<时间>-<域名>-<答案>.<扩展名>`，
 站点报验证码错误时可以拿来对照。

@@ -3,7 +3,8 @@
 POST /solve   Authorization: Bearer <SOLVER_TOKEN>
   request  {"kind":"turnstile"|"recaptcha_v2","site_key":"...","page_url":"https://shop.example/cart","action":"","cdata":"",
             "proxy":"socks5://127.0.0.1:1080"}   (proxy optional: the site's egress; the token is made from that IP)
-           add "click":"#login" to use the real page instead (see below)
+           add "click":"#login" to use the real page instead (see below); with it, optional
+           "cookies":"a=1; b=2" and "user_agent":"..." open that page in the caller's session
            {"kind":"image","image":"<base64 png/jpg>","page_url":"..."}   (classic text captcha, OCR by ddddocr)
   response {"token":"...","user_agent":"..."} | {"error":"..."}   (image: token = recognised text)
 GET  /healthz -> ok
@@ -17,7 +18,9 @@ Click mode ("click": CSS selector of the page's own submit button): some sites o
 from their own widget fired by a real click and posted within about a second (seen on a WHMCS
 login). The solver then loads the real page, points that form's action at javascript:void(0) so
 nothing is sent, fills empty required fields with throw-away values, clicks the button and reads the
-token the widget writes to its response field: the caller must submit it at once.
+token the widget writes to its response field: the caller must submit it at once. Pages behind the
+caller's session (a WHMCS checkout with its cart) get the caller's cookies and user agent, so the
+widget runs in the same session and from the same browser identity that will post the form.
 
 reCAPTCHA v2 is rendered invisible and executed (WHMCS uses invisible keys); a checkbox key
 falls back to the checkbox. An image challenge is not solved: the request fails instead.
@@ -181,6 +184,18 @@ def proxy_option(raw):
     return option
 
 
+def parse_cookies(header, page_url):
+    """'a=1; b=2' (a Cookie header) -> Playwright cookies scoped to page_url's host, path /."""
+    target = urlsplit(page_url)
+    base = f"{target.scheme}://{target.netloc}/"
+    cookies = []
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies.append({"name": name, "value": value, "url": base})
+    return cookies
+
+
 class Browser:
     """One Chromium, started lazily and owned by a single worker thread.
 
@@ -196,9 +211,9 @@ class Browser:
         self.closing = []  # contexts to close after the reply went out (click-mode tokens age fast)
         threading.Thread(target=self._worker, daemon=True).start()
 
-    def solve(self, kind, site_key, page_url, action="", cdata="", proxy="", click=""):
+    def solve(self, kind, site_key, page_url, action="", cdata="", proxy="", click="", cookies="", user_agent=""):
         done = Future()
-        self.jobs.put((done, (kind, site_key, page_url, action, cdata, proxy, click)))
+        self.jobs.put((done, (kind, site_key, page_url, action, cdata, proxy, click, cookies, user_agent)))
         return done.result(timeout=SOLVE_TIMEOUT + 60)
 
     def _worker(self):
@@ -254,9 +269,9 @@ class Browser:
                 pass
             self.browser, self.pw = None, None
 
-    def _solve(self, kind, site_key, page_url, action, cdata, proxy="", click=""):
+    def _solve(self, kind, site_key, page_url, action, cdata, proxy="", click="", cookies="", user_agent=""):
         if click:
-            return self._solve_click(page_url, click, proxy)
+            return self._solve_click(page_url, click, proxy, cookies, user_agent)
         target = urlsplit(page_url)
         stub_url = f"{target.scheme}://{target.netloc}{target.path or '/'}"
         if kind == "recaptcha_v2":
@@ -304,8 +319,13 @@ class Browser:
         finally:
             context.close()
 
-    def _solve_click(self, page_url, selector, proxy=""):
-        context = self.browser.new_context(viewport={"width": 1200, "height": 900}, proxy=proxy_option(proxy))
+    def _solve_click(self, page_url, selector, proxy="", cookies="", user_agent=""):
+        options = {"viewport": {"width": 1200, "height": 900}, "proxy": proxy_option(proxy)}
+        if user_agent:
+            options["user_agent"] = user_agent
+        context = self.browser.new_context(**options)
+        if cookies:
+            context.add_cookies(parse_cookies(cookies, page_url))
         # Closed by the worker after the reply: the token must reach the caller without that delay.
         self.closing.append(context)
         deadline = time.time() + SOLVE_TIMEOUT  # one budget for every step: slow sites must not stack timeouts
@@ -413,7 +433,8 @@ class Handler(BaseHTTPRequestHandler):
         started = time.time()
         try:
             proxy_option(req.get("proxy", ""))  # reject a bad proxy before queueing
-            result = BROWSER.solve(kind, site_key, page_url, req.get("action", ""), req.get("cdata", ""), req.get("proxy", ""), req.get("click", ""))
+            result = BROWSER.solve(kind, site_key, page_url, req.get("action", ""), req.get("cdata", ""), req.get("proxy", ""), req.get("click", ""),
+                                   req.get("cookies", ""), req.get("user_agent", ""))
         except Exception as exc:  # noqa: BLE001 - report every failure to the caller
             log.warning("solve %s failed after %.1fs: %s", urlsplit(page_url).netloc, time.time() - started, exc)
             return self._reply(200, {"error": str(exc)})
